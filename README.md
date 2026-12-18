@@ -1,6 +1,6 @@
-# Create for Horizon — 0.1.2 (press, kinetics engine + interop surface)
+# Create for Horizon — 0.1.3 (re-cut to pin 7ec3f5b; kinetics engine + interop surface)
 
-A native `.hmod` for Horizon (pin `0a875da` / mixins `e59da90`, game 26.3). It publishes the
+A native `.hmod` for Horizon (pin `7ec3f5b` / mixins `e59da90`, game 26.3). It publishes the
 world/data surface dependent add-ons bind to, solves connected rotation, and runs a working press:
 
 - `create:creative_motor`, `create:shaft`, `create:cogwheel`, `create:large_cogwheel`,
@@ -25,14 +25,24 @@ contraptions, trains and Ponder are out of scope; see `notes.md` for the stated 
 
 ## Building and checking
 
+The hosted pipeline is the only build/test/e2e path (no local cargo on the dev host):
+
+```sh
+ports/tools/gh-slice.sh prepare create     # test branch + adapted workflow
+ports/tools/gh-slice.sh dispatch create    # workflow run
+ports/tools/gh-slice.sh watch-bg create <run-id>
+ports/tools/gh-slice.sh await create <run-id>
+ports/tools/gh-slice.sh mirror create <run-id>  # logs + deploys create.hmod
+```
+
+Local, tool-free checks (no toolchain needed):
+
 ```sh
 python3 tools/gen_assets.py --check          # art is reproducible
 python3 tools/inventory.py --check           # the carried-id contract
 python3 tools/check_provenance.py --check    # zero jar-derived asset bytes
 ports/tools/verify-sdk-package.py create     # the package gate
 ```
-
-Every build/test/e2e step goes through `ports/tools/build-slot.sh` with `--port ports/create`.
 
 ## Licence
 
