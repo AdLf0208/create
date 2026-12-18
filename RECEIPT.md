@@ -1,11 +1,11 @@
-# Package receipt — create 0.1.1
+# Package receipt — create 0.1.2
 
 | field | value |
 |---|---|
-| version | `0.1.1` |
+| version | `0.1.2` |
 | file | `create.hmod` |
-| bytes | 34,810 |
-| sha256 | `bec224ec6802c113b0082bbbce78627f523770005333455ebb523f09c2a41b90` |
+| bytes | 38,309 |
+| sha256 | `d1049d3dc10254683e012663e3091afabf7615a3fe802a4e18a1d0f89cf026e1` |
 | source | this tag — the tree here is the source that produced the archive |
 | game | 26.3 |
 | horizon | `0a875da91dbb0fdcb7ba8c42c11341aa229af51a` |

@@ -23,8 +23,8 @@ pub(crate) const COGWHEEL: &str = "create:cogwheel";
 pub(crate) const LARGE_COGWHEEL: &str = "create:large_cogwheel";
 pub(crate) const ENCASED_SHAFT: &str = "create:encased_shaft";
 pub(crate) const PRESS: &str = "create:mechanical_press";
-/// Every carried id that gets a kinetic block entity.
-const KINETIC_IDS: [&str; 5] = [SHAFT, COGWHEEL, LARGE_COGWHEEL, ENCASED_SHAFT, PRESS];
+/// Every carried id that gets a kinetic block entity (the press has its own part below).
+const KINETIC_IDS: [&str; 4] = [SHAFT, COGWHEEL, LARGE_COGWHEEL, ENCASED_SHAFT];
 
 /// The one Part attached to the Creative Motor: its block entity and the tick/publish path.
 struct Motor;
@@ -85,6 +85,41 @@ impl BlockEntityPart for Kinetic {
     }
 }
 
+/// The mechanical press: its own block entity ticks the artefact's item transform from the
+/// speed the solver published into its saved NBT.
+struct Press;
+
+#[mod_api::horizon_part]
+impl BlockPart for Press {}
+
+#[mod_api::horizon_part]
+impl BlockEntityPart for Press {
+    fn block_entity(
+        &self,
+        _level: LevelSide,
+        event: &mut BlockEntityEvent<'_>,
+    ) -> Option<Compound> {
+        (event.block == PRESS).then(support::initial_press_data)
+    }
+
+    fn block_entity_ticks(&self, _host: &dyn Host, event: &mut BlockEntityTicksEvent<'_>) {
+        if event.block == PRESS {
+            event.ticks = true;
+        }
+    }
+
+    fn block_entity_tick(&self, _host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
+        support::on_press_tick(event);
+    }
+
+    fn block_entity_update_tag(
+        &self,
+        event: &mut BlockEntityUpdateTagEvent<'_>,
+    ) -> Option<Compound> {
+        Some(support::press_published_fields(&event.entity.nbt))
+    }
+}
+
 #[derive(Default)]
 struct Mod;
 
@@ -101,6 +136,10 @@ impl Hooks for Mod {
             KINETIC_IDS.iter().map(|id| (*id).to_owned()).collect(),
         );
         if let Err(error) = r.attach_block_entity_part(&kinetic, "kinetic", Arc::new(Kinetic)) {
+            support::warn_refused(error);
+        }
+        let press = r.declare_block_entity_type("press", vec![PRESS.to_owned()]);
+        if let Err(error) = r.attach_block_entity_part(&press, "press", Arc::new(Press)) {
             support::warn_refused(error);
         }
     }

@@ -14,17 +14,21 @@ use mod_api::{
     ServerHost, Tag, Text,
 };
 
-use crate::MOTOR;
 use crate::runtime::{
-    DEFAULT_SPEED, KineticNode, KineticState, MOTOR_CAPACITY, NetworkStatus, Pos, node_from_state,
-    solve_network, source_state,
+    DEFAULT_SPEED, KineticNode, KineticState, MOTOR_CAPACITY, NetworkStatus, Pos, PressState,
+    node_from_state, press_tick, solve_network, source_state,
 };
+use crate::{MOTOR, PRESS};
 
 /// published NBT keys — the exact shape add-ons consume (architecture doc §2.4).
 const SPEED: &str = "Speed";
 const CAPACITY: &str = "Capacity";
 const STRESS: &str = "Stress";
 const STATUS: &str = "NetworkStatus";
+/// The press's own transform state, persisted beside the four published fields.
+const INPUT: &str = "InputItem";
+const OUTPUT: &str = "OutputItem";
+const PROGRESS: &str = "PressProgress";
 
 /// The status strings a Create network publishes.
 const RUNNING: &str = "Running";
@@ -45,6 +49,50 @@ pub(crate) fn idle_data() -> Compound {
     let mut data = Compound::new();
     write_published(&mut data, source_state(0, 0));
     data
+}
+
+/// A newly placed press: unpowered, empty, and with an unstarted head.
+pub(crate) fn initial_press_data() -> Compound {
+    let mut data = idle_data();
+    put_string(&mut data, INPUT, "");
+    put_string(&mut data, OUTPUT, "");
+    put_int(&mut data, PROGRESS, 0);
+    data
+}
+
+/// Read one press tick: the speed is the one the solver published into this block's own NBT
+/// (mechanism 2 — the same world/data feed an add-on reads from a neighbouring block).
+pub(crate) fn on_press_tick(event: &mut BlockEntityTickEvent<'_>) {
+    let saved = event.entity.nbt.clone();
+    let speed = read_i64(&saved, SPEED).unwrap_or(0) as i32;
+    let mut state = PressState {
+        input: read_string(&saved, INPUT).filter(|s| !s.is_empty()),
+        output: read_string(&saved, OUTPUT).filter(|s| !s.is_empty()),
+        progress: read_i64(&saved, PROGRESS).unwrap_or(0) as i32,
+    };
+    let before = state.clone();
+    // The bool marks the strike; progress changes are detected by comparing the state.
+    let _ = press_tick(&mut state, speed);
+    if state == before {
+        *event.reply = BlockEntityTickReply::Unchanged;
+        return;
+    }
+    let mut data = saved;
+    put_string(&mut data, INPUT, state.input.as_deref().unwrap_or(""));
+    put_string(&mut data, OUTPUT, state.output.as_deref().unwrap_or(""));
+    put_int(&mut data, PROGRESS, state.progress);
+    event.entity.nbt = data;
+}
+
+/// The four published fields plus the press transform state, for the client snapshot.
+pub(crate) fn press_published_fields(nbt: &Compound) -> Compound {
+    let mut tag = published_fields(nbt);
+    for key in [INPUT, OUTPUT, PROGRESS] {
+        if let Some(value) = field(nbt, key) {
+            tag.insert(key.into(), value.clone());
+        }
+    }
+    tag
 }
 
 /// One tick: derive the four fields from the saved speed and write them back in place.
@@ -129,13 +177,29 @@ fn read_status(data: &Compound) -> String {
     }
 }
 
+/// Store a UTF-8 string field (`Compound` is keyed by UTF-16 `JavaString`).
+fn put_string(data: &mut Compound, key: &str, value: &str) {
+    data.insert(key.into(), Tag::String(value.into()));
+}
+
+fn read_string(data: &Compound, key: &str) -> Option<String> {
+    match field(data, key) {
+        Some(Tag::String(text)) => Some(text.to_string_lossy()),
+        _ => None,
+    }
+}
+
+fn put_int(data: &mut Compound, key: &str, value: i32) {
+    data.insert(key.into(), Tag::Int(value));
+}
+
 pub(crate) fn warn_refused(error: impl std::fmt::Display) {
     eprintln!(
         "Create: the motor block-entity part was refused: {error} -- the readout will not run"
     );
 }
 
-/// `/create source <pos>` and `/create network <pos>`.
+/// `/create source <pos>`, `/create network <pos>` and the press's load/readout pair.
 pub(crate) fn on_register_commands(event: &mut RegisterCommandsEvent<'_>) {
     event
         .commands
@@ -143,6 +207,12 @@ pub(crate) fn on_register_commands(event: &mut RegisterCommandsEvent<'_>) {
     event
         .commands
         .push(Command::new("create network <pos:block_pos>"));
+    event
+        .commands
+        .push(Command::new("create press load <pos:block_pos> <item:id>"));
+    event
+        .commands
+        .push(Command::new("create press <pos:block_pos>"));
 }
 
 /// Reply lines are parsed by `tools/e2e.sh`; the prefix names this mod's readout.
@@ -163,6 +233,11 @@ pub(crate) fn on_run_mod_command(
     match sub {
         "source" => source_readout(host, invocation),
         "network" => network_readout(host, invocation),
+        "press" => match literals.next() {
+            Some("load") => press_load(host, invocation),
+            Some(_) => Flow::Continue,
+            None => press_readout(host, invocation),
+        },
         _ => Flow::Continue,
     }
 }
@@ -291,6 +366,114 @@ fn network_readout(host: &mut dyn ServerHost, invocation: &CommandInvocation) ->
             read_i64(&published, STRESS).unwrap_or(0),
             read_i64(&published, CAPACITY).unwrap_or(0),
             read_status(&published)
+        ),
+    );
+    Flow::Cancel
+}
+
+/// `/create press load <pos> <item>` — put one item in the press's input slot.
+fn press_load(host: &mut dyn ServerHost, invocation: &CommandInvocation) -> Flow {
+    let Some(pos) = block_pos(invocation, "pos") else {
+        reply(
+            host,
+            "CREATE_PRESS refused: usage /create press load <pos> <item>",
+        );
+        return Flow::Cancel;
+    };
+    let Some(level) = level(host, &invocation.dimension) else {
+        reply(host, "CREATE_PRESS refused: dimension not loaded");
+        return Flow::Cancel;
+    };
+    let Some(block) = level.block(&*host, pos) else {
+        reply(host, "CREATE_PRESS refused: position not loaded");
+        return Flow::Cancel;
+    };
+    if block.id(&*host) != PRESS {
+        reply(host, &format!("CREATE_PRESS refused: no press at {pos:?}"));
+        return Flow::Cancel;
+    }
+    let Some(CommandArgumentValue::String(item)) = invocation.argument("item") else {
+        reply(host, "CREATE_PRESS refused: item id not understood");
+        return Flow::Cancel;
+    };
+    let Some(entity) = host.block_entity(level, pos) else {
+        reply(
+            host,
+            "CREATE_PRESS refused: no block entity at that position",
+        );
+        return Flow::Cancel;
+    };
+    let mut data = Compound::new();
+    put_string(&mut data, INPUT, item);
+    put_string(&mut data, OUTPUT, "");
+    put_int(&mut data, PROGRESS, 0);
+    let _ = entity.merge_data(host, data);
+    reply(
+        host,
+        &format!(
+            "CREATE_PRESS load x={} y={} z={} input={item}",
+            pos[0], pos[1], pos[2]
+        ),
+    );
+    Flow::Cancel
+}
+
+/// `/create press <pos>` — the parsed transform readout. `neighbour_speed` is read straight
+/// from an adjacent block entity's published NBT (mechanism 2), not from a Rust symbol.
+fn press_readout(host: &mut dyn ServerHost, invocation: &CommandInvocation) -> Flow {
+    let Some(pos) = block_pos(invocation, "pos") else {
+        reply(host, "CREATE_PRESS refused: usage /create press <pos>");
+        return Flow::Cancel;
+    };
+    let Some(level) = level(host, &invocation.dimension) else {
+        reply(host, "CREATE_PRESS refused: dimension not loaded");
+        return Flow::Cancel;
+    };
+    let Some(block) = level.block(&*host, pos) else {
+        reply(host, "CREATE_PRESS refused: position not loaded");
+        return Flow::Cancel;
+    };
+    if block.id(&*host) != PRESS {
+        reply(host, &format!("CREATE_PRESS refused: no press at {pos:?}"));
+        return Flow::Cancel;
+    }
+    let Some(entity) = host.block_entity(level, pos) else {
+        reply(
+            host,
+            "CREATE_PRESS refused: no block entity at that position",
+        );
+        return Flow::Cancel;
+    };
+    let data = entity.data(&*host).unwrap_or_default();
+    let speed = read_i64(&data, SPEED).unwrap_or(0);
+    let input = read_string(&data, INPUT).unwrap_or_default();
+    let output = read_string(&data, OUTPUT).unwrap_or_default();
+    let progress = read_i64(&data, PROGRESS).unwrap_or(0);
+
+    let mut neighbour_speed = 0_i64;
+    let h: &dyn Host = &*host;
+    for delta in [
+        [1, 0, 0],
+        [-1, 0, 0],
+        [0, 1, 0],
+        [0, -1, 0],
+        [0, 0, 1],
+        [0, 0, -1],
+    ] {
+        let next = [pos[0] + delta[0], pos[1] + delta[1], pos[2] + delta[2]];
+        let published = h
+            .block_entity(level, next)
+            .and_then(|neighbour| neighbour.data(h));
+        if let Some(published) = published {
+            neighbour_speed = neighbour_speed.max(read_i64(&published, SPEED).unwrap_or(0));
+        }
+    }
+
+    reply(
+        host,
+        &format!(
+            "CREATE_PRESS x={} y={} z={} speed={speed} neighbour_speed={neighbour_speed} input={input} output={output} progress={progress}",
+            pos[0], pos[1], pos[2]
         ),
     );
     Flow::Cancel

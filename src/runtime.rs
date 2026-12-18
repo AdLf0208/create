@@ -286,6 +286,126 @@ pub fn solve_network(
     )
 }
 
+/// The artefact's press cycle length (`PressingBehaviour.CYCLE = 240`).
+pub const PRESS_CYCLE: i32 = 240;
+/// The head strikes, and the item transforms, at `runningTicks == 120`.
+pub const PRESS_STROKE: i32 = 120;
+/// Divisor of the artefact's tick-speed curve (`512.0f`).
+const PRESS_RATE_DIVISOR: f32 = 512.0;
+/// The slowest and fastest head advance per server tick of that curve.
+const PRESS_RATE_MIN: f32 = 1.0;
+const PRESS_RATE_MAX: f32 = 60.0;
+
+/// Head advance in `runningTicks` per server tick at a given speed.
+///
+/// Clean-room reading of `PressingBehaviour.getRunningTickSpeed()` in the cached artefact:
+/// `0` when stopped, otherwise `(int) lerp(1, 60, clamp(|rpm| / 512, 0, 1))`. At the 16 RPM
+/// canonical source speed the press advances 2 per tick and strikes after 60 ticks.
+#[must_use]
+pub fn press_tick_speed(rpm: i32) -> i32 {
+    if rpm == 0 {
+        return 0;
+    }
+    let fraction = (rpm.unsigned_abs() as f32 / PRESS_RATE_DIVISOR).clamp(0.0, 1.0);
+    (PRESS_RATE_MIN + (PRESS_RATE_MAX - PRESS_RATE_MIN) * fraction) as i32
+}
+
+/// Server ticks until the head reaches its strike point, or `None` when unpowered.
+#[must_use]
+pub fn press_stroke_ticks(rpm: i32) -> Option<i32> {
+    let rate = press_tick_speed(rpm);
+    (rate > 0).then(|| (PRESS_STROKE + rate - 1) / rate)
+}
+
+/// One pressing recipe from the artefact's `data/create/recipe/pressing/*.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PressRecipe {
+    /// The ingredient as declared by the artefact (an item tag).
+    pub input: &'static str,
+    /// The produced item id.
+    pub output: &'static str,
+}
+
+/// The artefact's pressing recipes whose outputs are carried ids in this port.
+pub const PRESS_RECIPES: [PressRecipe; 4] = [
+    PressRecipe {
+        input: "c:ingots/iron",
+        output: "create:iron_sheet",
+    },
+    PressRecipe {
+        input: "c:ingots/brass",
+        output: "create:brass_sheet",
+    },
+    PressRecipe {
+        input: "c:ingots/copper",
+        output: "create:copper_sheet",
+    },
+    PressRecipe {
+        input: "c:ingots/gold",
+        output: "create:golden_sheet",
+    },
+];
+
+/// Resolve an inserted item id to the artefact's declared pressing output.
+///
+/// Both the tag spelling from the recipe file and the concrete ingot id are accepted, so an
+/// add-on that inserts either form gets the same sheet. An unknown input yields `None`.
+#[must_use]
+pub fn pressing_output(input: &str) -> Option<&'static str> {
+    match input {
+        "c:ingots/iron" | "minecraft:iron_ingot" => Some("create:iron_sheet"),
+        "c:ingots/brass" | "create:brass_ingot" => Some("create:brass_sheet"),
+        "c:ingots/copper" | "minecraft:copper_ingot" => Some("create:copper_sheet"),
+        "c:ingots/gold" | "minecraft:gold_ingot" => Some("create:golden_sheet"),
+        _ => None,
+    }
+}
+
+/// The press's persistent transform state, stored in its block entity's saved data.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PressState {
+    /// The item being pressed, or `None` once consumed.
+    pub input: Option<String>,
+    /// The sheet produced at the strike, or `None` before it.
+    pub output: Option<String>,
+    /// `runningTicks`, capped at the artefact's strike point.
+    pub progress: i32,
+}
+
+impl PressState {
+    /// A fresh state holding one input item, with an unstarted head.
+    #[must_use]
+    pub fn with_input(item: &str) -> Self {
+        Self {
+            input: Some(item.to_owned()),
+            output: None,
+            progress: 0,
+        }
+    }
+}
+
+/// Advance one press tick, consuming the input and publishing the output at the strike.
+///
+/// Returns whether the transform happened on this tick. An unpowered press, an empty press
+/// or an input with no declared recipe leaves the state untouched.
+#[must_use]
+pub fn press_tick(state: &mut PressState, rpm: i32) -> bool {
+    let Some(output) = state.input.as_deref().and_then(pressing_output) else {
+        return false;
+    };
+    let rate = press_tick_speed(rpm);
+    if rate == 0 {
+        return false;
+    }
+    state.progress = (state.progress + rate).min(PRESS_STROKE);
+    if state.progress >= PRESS_STROKE {
+        state.output = Some(output.to_owned());
+        state.input = None;
+        return true;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -503,5 +623,85 @@ mod solver_tests {
                 .axis,
             Axis::Z
         );
+    }
+}
+
+/// Slice 3 (0.1.2): the mechanical press as a working consumer. Written before
+/// the press model exists; each test names the artefact value it pins.
+#[cfg(test)]
+mod press_tests {
+    use super::*;
+
+    #[test]
+    fn press_tick_speed_matches_the_artefact_curve() {
+        // PressingBehaviour.getRunningTickSpeed(): (int) lerp(1, 60, clamp(|rpm|/512, 0, 1)).
+        assert_eq!(press_tick_speed(0), 0);
+        assert_eq!(press_tick_speed(16), 2);
+        assert_eq!(press_tick_speed(32), 4);
+        assert_eq!(press_tick_speed(256), 30);
+    }
+
+    #[test]
+    fn press_strikes_in_sixty_ticks_at_canonical_speed() {
+        // The head strikes at runningTicks == 120; at 16 RPM it advances 2 per tick.
+        assert_eq!(press_stroke_ticks(16), Some(60));
+        assert_eq!(press_stroke_ticks(0), None);
+    }
+
+    #[test]
+    fn unpowered_press_leaves_the_input_untouched() {
+        let mut state = PressState::with_input("minecraft:iron_ingot");
+        assert!(!press_tick(&mut state, 0));
+        assert_eq!(state.input.as_deref(), Some("minecraft:iron_ingot"));
+        assert_eq!(state.output, None);
+        assert_eq!(state.progress, 0);
+    }
+
+    #[test]
+    fn press_transform_consumes_input_and_yields_the_declared_sheet() {
+        let mut state = PressState::with_input("minecraft:iron_ingot");
+        let mut struck = false;
+        for tick in 1..=60 {
+            struck |= press_tick(&mut state, 16);
+            if struck {
+                assert_eq!(tick, 60, "the artefact strikes exactly at tick 60");
+                break;
+            }
+        }
+        assert!(struck, "a powered press must strike");
+        assert_eq!(state.input, None, "the input is consumed");
+        assert_eq!(state.output.as_deref(), Some("create:iron_sheet"));
+    }
+
+    #[test]
+    fn a_non_recipe_input_is_never_transformed() {
+        let mut state = PressState::with_input("minecraft:stone");
+        for _ in 0..200 {
+            assert!(!press_tick(&mut state, 16));
+        }
+        assert_eq!(state.input.as_deref(), Some("minecraft:stone"));
+        assert_eq!(state.output, None);
+    }
+
+    #[test]
+    fn press_recipe_outputs_are_the_carried_sheet_ids() {
+        assert_eq!(
+            pressing_output("minecraft:iron_ingot"),
+            Some("create:iron_sheet")
+        );
+        assert_eq!(
+            pressing_output("create:brass_ingot"),
+            Some("create:brass_sheet")
+        );
+        assert_eq!(
+            pressing_output("minecraft:copper_ingot"),
+            Some("create:copper_sheet")
+        );
+        assert_eq!(
+            pressing_output("minecraft:gold_ingot"),
+            Some("create:golden_sheet")
+        );
+        assert_eq!(pressing_output("minecraft:stone"), None);
+        assert_eq!(PRESS_RECIPES.len(), 4);
     }
 }

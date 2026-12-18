@@ -1,7 +1,7 @@
-# Create for Horizon — 0.1.1 (kinetics engine + interop surface)
+# Create for Horizon — 0.1.2 (press, kinetics engine + interop surface)
 
 A native `.hmod` for Horizon (pin `0a875da` / mixins `e59da90`, game 26.3). It publishes the
-world/data surface dependent add-ons bind to and, from 0.1.1, solves connected rotation:
+world/data surface dependent add-ons bind to, solves connected rotation, and runs a working press:
 
 - `create:creative_motor`, `create:shaft`, `create:cogwheel`, `create:large_cogwheel`,
   `create:encased_shaft` and `create:mechanical_press` each carry a block entity publishing
@@ -9,9 +9,13 @@ world/data surface dependent add-ons bind to and, from 0.1.1, solves connected r
 - a pure, bounded network solver in `src/runtime.rs` recognises those ids, propagates rotation
   across connected axes, and charges stress as `Σ impact × |speed| / 16` (a press is 8 SU at the
   artefact's canonical 16 RPM);
-- parsed commands `/create source <x> <y> <z>` and `/create network <x> <y> <z>` return the four
-  values, and the network command publishes the result into every node's saved data — the same
-  read path an add-on uses;
+- the mechanical press consumes one item at the artefact's strike tick and yields the declared
+  sheet (`minecraft:iron_ingot` → `create:iron_sheet` at 16 RPM after 60 ticks); an unpowered press
+  leaves its input untouched;
+- parsed commands `/create source <x> <y> <z>`, `/create network <x> <y> <z>`,
+  `/create press load <x> <y> <z> <item>` and `/create press <x> <y> <z>` return the four values,
+  the neighbour's published speed and the press transform — the network command publishes the result
+  into every node's saved data, the same read path an add-on uses;
 - the Create ids named by viable add-ons (motor block item, `andesite_alloy`, brass and sheet
   items, one craftable recipe, its loot table and the `c:nuggets/iron` tag), all with regenerated
   art.

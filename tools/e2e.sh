@@ -11,10 +11,15 @@
 #  E  the kinetics engine: motor (300,101,0) → shaft[axis=x] (301,101,0) → press (302,101,0)
 #     publishes speed=16 stress=8 at the shaft; an unconnected shaft at (305,101,0) is idle,
 #     and a press at (304,101,0) outside the component must not add stress (differential).
+#  F  the mechanical press as a working consumer: load one iron ingot into the powered press at
+#     (302,101,0), read the adjacent shaft's published speed from its block entity NBT, tick to
+#     the artefact's 60-tick strike, and assert the input was consumed and create:iron_sheet
+#     appeared. The unpowered press at (304,101,0) must leave its input untouched.
 #
 # The control run uses the unmodded Nightly game (`GAME=$CONTROL_GAME`): the command does
 # not exist, phase A's line never arrives, and the leg fails (EXIT:1). `SELFTEST=1` changes
-# only phase E's expected stress from 8 to 9, so the inverted assertion fails there (EXIT:1).
+# only phase E's expected stress from 8 to 9; `SELFTEST=press` changes only phase F's expected
+# output to create:brass_sheet, so the inverted assertion fails there (EXIT:1).
 #
 # Every mod command goes through `ctl chat` and every reply is read from `ctl events
 # --since` (a sequence marker), never from the tail of the log.
@@ -40,6 +45,8 @@ Y=101
 EXPECT="CREATE_SOURCE x=$X0 y=$Y z=0 speed=16 capacity=16384 stress=0 status=Running"
 EXPECT_NET="CREATE_NETWORK x=$((X0 + 1)) y=$Y z=0 speed=16 stress=8 capacity=16384 status=Running"
 if [ "$SELFTEST" = 1 ]; then EXPECT_NET="CREATE_NETWORK x=$((X0 + 1)) y=$Y z=0 speed=16 stress=9 capacity=16384 status=Running"; fi
+EXPECT_PRESS_OUT=create:iron_sheet
+if [ "$SELFTEST" = press ]; then EXPECT_PRESS_OUT=create:brass_sheet; fi
 
 [ -x "$CTL" ] || { echo "missing horizon-ctl: $CTL" >&2; exit 1; }
 [ -x "$GAME" ] || { echo "missing game: $GAME" >&2; exit 1; }
@@ -215,4 +222,52 @@ case "$REPLY" in
     *) fail "E differential: an unconnected press changed the network, got '$REPLY'" ;;
 esac
 
-echo "PASS: Create interop surface and kinetics engine proven in game (LEG=${LEG:-green} SELFTEST=$SELFTEST)"
+# Phase F — the mechanical press as a working consumer (0.1.2). The powered press at X0+2
+# already has the solved Speed published into its own saved NBT by phase E's network solve.
+PRESS_X=$((X0 + 2))
+REPLY=$(ask "CREATE_PRESS load" "create press load $PRESS_X $Y 0 minecraft:iron_ingot")
+echo "F load reply: $REPLY"
+case "$REPLY" in
+    *"CREATE_PRESS load x=$PRESS_X y=$Y z=0 input=minecraft:iron_ingot"*)
+        echo "  F: one iron ingot loaded into the press" >&2 ;;
+    *) fail "F load: expected a loaded iron ingot, got '$REPLY'" ;;
+esac
+
+# The adjacent shaft's published NBT is read through the same world/data path an add-on uses.
+REPLY=$(ask "CREATE_PRESS" "create press $PRESS_X $Y 0")
+echo "F before reply: $REPLY"
+case "$REPLY" in
+    *"CREATE_PRESS x=$PRESS_X y=$Y z=0 speed=16 neighbour_speed=16 input=minecraft:iron_ingot output= progress="*)
+        echo "  F: powered press holds the input; neighbour publishes speed=16" >&2 ;;
+    *) fail "F before: expected a loaded powered press, got '$REPLY'" ;;
+esac
+
+# The artefact strikes at runningTicks==120; at its canonical 16 RPM the head advances 2/tick.
+ctl wait 70 >/dev/null
+REPLY=$(ask "CREATE_PRESS" "create press $PRESS_X $Y 0")
+echo "F after reply: $REPLY"
+case "$REPLY" in
+    *"CREATE_PRESS x=$PRESS_X y=$Y z=0 speed=16 neighbour_speed=16 input= output=$EXPECT_PRESS_OUT progress=120"*)
+        echo "  F: struck at tick 60; input consumed and $EXPECT_PRESS_OUT produced" >&2 ;;
+    *) fail "F transform: expected output=$EXPECT_PRESS_OUT, got '$REPLY'" ;;
+esac
+
+# Counterfactual: the press at X0+4 has no adjacent source, so its input must stay untouched.
+COLD_X=$((X0 + 4))
+REPLY=$(ask "CREATE_PRESS load" "create press load $COLD_X $Y 0 minecraft:iron_ingot")
+echo "F cold load reply: $REPLY"
+case "$REPLY" in
+    *"CREATE_PRESS load x=$COLD_X y=$Y z=0 input=minecraft:iron_ingot"*)
+        echo "  F: unpowered press loaded" >&2 ;;
+    *) fail "F cold load: got '$REPLY'" ;;
+esac
+ctl wait 70 >/dev/null
+REPLY=$(ask "CREATE_PRESS" "create press $COLD_X $Y 0")
+echo "F cold reply: $REPLY"
+case "$REPLY" in
+    *"CREATE_PRESS x=$COLD_X y=$Y z=0 speed=0 neighbour_speed=0 input=minecraft:iron_ingot output= progress=0"*)
+        echo "  F: unpowered press left the input untouched" >&2 ;;
+    *) fail "F cold control: expected an untouched input, got '$REPLY'" ;;
+esac
+
+echo "PASS: Create interop surface, kinetics engine and press transform proven in game (LEG=${LEG:-green} SELFTEST=$SELFTEST)"

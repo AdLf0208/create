@@ -1,4 +1,4 @@
-# Create for Horizon — port notes (slice 2, `0.1.1` — kinetics engine)
+# Create for Horizon — port notes (slice 3, `0.1.2` — mechanical press consumer)
 
 Skills: superpowers/using-superpowers, brainstorming, writing-plans, test-driven-development, systematic-debugging, verification-before-completion; BeautifulRust/rust-best-practices, rust-review
 
@@ -53,6 +53,47 @@ and the entity view (`ports/_shared/sdk/0a875da/.../generated/mod_api_generated.
 `/create network <pos>` query path, which has the caller's dimension, and publishes into **every
 node's** saved data with `BlockEntityRef::merge_data` (`mod_api_generated_host.rs:87`). This is the
 same world/data contract an add-on consumes; per-tick re-solving is a later gap, not a fake.
+
+## Slice 3 (`0.1.2`) — the mechanical press as a working consumer
+
+The press stops being a stress-only node: it now transforms a carried input into the artefact's
+declared sheet, driven by the speed **published into its own saved NBT** by the 0.1.1 solve. New
+NBT fields on the press block entity: `InputItem`, `OutputItem`, `PressProgress` (strings/int),
+alongside the four published kinetic fields. `/create press load <pos> <item:id>` inserts one item,
+`/create press <pos>` reads the parsed transform and the adjacent block entity's published speed.
+
+### Press rules as read (clean-room, from the cached artefact)
+
+- **Recipe (data authority).** `data/create/recipe/pressing/iron_ingot.json` in the jar declares
+  `type: create:pressing`, ingredient `{ "tag": "c:ingots/iron" }`, result `create:iron_sheet`.
+  The sibling recipes `brass_ingot.json`, `copper_ingot.json` and `gold_ingot.json` press their
+  ingot tags into `create:brass_sheet`, `create:copper_sheet` and `create:golden_sheet`. All four
+  outputs are carried ids (except golden_sheet, included as the artefact's fourth pressed sheet).
+  The pure model accepts both the tag spelling and the concrete ingot id and yields the same sheet.
+- **Timing (class authority).** `PressingBehaviour.CYCLE = 240`. Its `getRunningTickSpeed()` reads
+  `(int) lerp(1.0, 60.0, clamp(|rpm| / 512.0, 0.0, 1.0))`, returning `0` when stopped: at the
+  artefact's canonical 16 RPM the head advances **2 ticks per server tick**, and **120** ticks is
+  the strike point (`runningTicks == 120` applies the transform), i.e. **60 ticks** to a sheet;
+  the head finishes after `runningTicks > 240`. `press_tick_speed`, `press_stroke_ticks` and
+  `press_tick` in `runtime.rs` re-derive this in integer/f32 arithmetic; unit tests pin 0→0,
+  16→2, 32→4, 256→30 and the 60-tick strike.
+- **Stopped means inert.** At speed 0 the head does not advance and the input is never consumed —
+  the artefact's own `if (speed == 0) return` in `PressingBehaviour.tick`. The e2e proves this with
+  an unpowered press held for the same 70-tick window.
+
+**Brief/artefact disagreement (resolved by the artefact):** the dispatch named "the artefact's
+andesite-alloy pressing recipe". The jar has **no** such recipe — andesite alloy is made by
+mixing/crafting (`data/create/recipe/mixing/andesite_alloy.json`,
+`data/create/recipe/crafting/materials/andesite_alloy.json`), never pressing. Per AGENTS.md ("when
+a brief and the artefact disagree, the artefact wins"), this slice carries the real pressing recipe
+whose output is a carried id, `c:ingots/iron → create:iron_sheet`, and records the discrepancy
+here instead of inventing a transform.
+
+**SDK deviation (recorded, not hidden):** the tick hook exposes no `LevelRef`, so a press tick
+cannot read a neighbouring block. It reads the `Speed` that the 0.1.1 query-path solver already
+published into the press's **own** saved NBT; the readout separately reads the adjacent shaft's
+published NBT (mechanism 2). The secondary gap `per-tick re-solve in block_entity_tick —
+blocked(no-level-in-tick-event)` stays open; the press consumes the published value, not a fresh solve.
 
 ## Inventory of the cached jar (measured with `unzip -Z1`, before choosing any family)
 
@@ -130,10 +171,12 @@ tree and passes on exactly this set.
 | node recognition (`shaft`, `encased_shaft`, cogs, motor, press) | tested | unit `node_recognition_covers_the_five_kinetic_ids_and_refuses_unknowns`; in-game setblock/read-back of `create:shaft[axis=x]` and the press (phase E) |
 | propagation along connected axes | tested | unit `solver_propagates_speed_from_motor_through_shaft_to_press` and `perpendicular_axes_do_not_connect`; phase E motor→shaft→press at 16 RPM |
 | stress accounting `Σ impact × \|speed\| / 16` | tested | unit `stress_sums_every_connected_consumer`, `stress_scales_with_speed`; phase E `CREATE_NETWORK … stress=8`, `SELFTEST=stress9` `EXIT:1` |
-| mechanical press *pressing* behaviour | not ported | 0.1.2: the press is a stress node in 0.1.1, but no item transform runs yet |
+| mechanical press *pressing* behaviour | tested | unit `press_transform_consumes_input_and_yields_the_declared_sheet`; phase F load → 70-tick wait → `CREATE_PRESS … input= output=create:iron_sheet progress=120`; `SELFTEST=press` inverts the output and ends `EXIT:1` |
+| press strike timing (60 ticks at 16 RPM) | tested | unit `press_strikes_in_sixty_ticks_at_canonical_speed`, `press_tick_speed_matches_the_artefact_curve`; phase F reads `progress=120` (the artefact's `runningTicks` strike point, reached after 60 ticks at 2/tick) |
+| unpowered press is inert | tested | phase F cold control at (304,101,0): `speed=0 neighbour_speed=0 input=minecraft:iron_ingot output= progress=0` after the same 70-tick window; unit `unpowered_press_leaves_the_input_untouched` |
 | unconnected shaft is idle | tested | unit `unconnected_shaft_is_idle`; phase E control shaft at (305,101,0) → `speed=0 … status=Idle` |
 | overstress status | tested (unit) | `overstressed_network_is_not_running`: capacity 4, stress 8 → `Overstressed`, theoretical speed kept |
-| neighbour BE publish (cross-mod data feed) | tested (in-port) | parsed `CREATE_NETWORK published …` read back from the shaft's saved NBT; the full add-on-side demonstration is the **cross-mod gate** below |
+| neighbour BE publish (cross-mod data feed) | tested (in-port) | parsed `CREATE_NETWORK published …` read back from the shaft's saved NBT, and phase F's `neighbour_speed=16` read from the adjacent shaft's published NBT; the full add-on-side demonstration is the **cross-mod gate** below |
 | Ponder / trains / contraptions / schematics | not ported | out of scope (deep tier) |
 | belts / chains / clutches / gearshift ratios | not ported | §3.1 rules 2–5; bounded slice, stated above |
 | per-tick re-solve in `block_entity_tick` | blocked(no-level-in-tick-event) | the tick event exposes no `LevelRef`; solve runs on the query path and publishes through `merge_data` |
@@ -148,71 +191,84 @@ gap are listed under "Solver rules as read" above. None is a defect in the artef
 bounded scope choice forced by the SDK surface or by the slice's tier — and each is pinned by a unit
 test or an in-game assertion rather than hidden.
 
-**Cross-mod demonstration gate (active):** the add-on half of the interop contract needs a dependent
-port's write ownership (a `bellsandwhistles`/`create_aquatic_ambitions` slice reading a neighbouring
-Create shaft's published fields). This job owns only `ports/create/**`, so the gate is reported and
-the assertion is kept inside this port's parsed `CREATE_NETWORK published …` readout, which proves
-the same world/data feed an add-on would consume. No cross-mod Rust symbol is used.
+**Cross-mod demonstration gate (ACTIVE — not claimed closed):** the accepted proof requires a
+second port, with its own write ownership, reading a neighbouring Create block entity's published
+values through mechanism 2. That port would be a `bellsandwhistles`/`create_aquatic_ambitions` slice;
+this job owns only `ports/create/**` and must not edit another port. Evidence produced here: the
+parsed `CREATE_NETWORK published x=301 … speed=16 …` read-back of the shaft's saved NBT (0.1.1) and
+phase F's `CREATE_PRESS … neighbour_speed=16`, both read straight from the adjacent block entity's
+published NBT rather than a Rust symbol. The assertion stays inside this port's parsed readout; the
+gate closes only when a paired dependent port asserts the same value from its own process.
 
 ## Verification (re-read from the artefacts)
 
-- **Delivered package:** `create.hmod`, **34,810 B**, sha256
-  `bec224ec6802c113b0082bbbce78627f523770005333455ebb523f09c2a41b90`, **68 entries**, no
-  `Cargo.lock`. `cargo horizon-mod check`: `native-mod, format native-1/0a875da…/e59da90…, for 26.3`;
-  it reports 172 API items used and "made for 0a875da".
-- **Red, verbatim** (`ports/_shared/evidence/create/sdk-test-red-solver.log`, the 0.1.1 solver
-  tests written before the solver existed): `error[E0425]: cannot find function `solve` in this scope`
-  (7 occurrences), `error[E0425]: cannot find function `node_from_state` in this scope` (9),
-  `error[E0599]: no variant or associated item named `Overstressed` found for enum
-  `runtime::NetworkStatus``, ending `error: could not compile `create` (lib test) due to 47 previous
-  errors` — exit 101.
-- **Green tests / lints** (`sdk-test.log`, `final-clippy.log`, `final-fmt.log`, regenerated after the
-  final package build): **12 passed / 0 failed** (8 new solver tests on top of 0.1.0's 4); clippy
-  `--all-targets -- -D warnings` exit 0; `cargo fmt --check` exit 0.
-- **Both `fits` lines on the delivered sha** (`sdk-fits.log`, `sdk-fits-other.log`):
-  `0a875da  made for` (exit 0) and `0b14f8a  fits` (exit 0). Both were run inside a build-slot
-  lease (`--step run`, package metadata only — no compile) because the remote box has no cached
-  SDK release for these two builds.
+- **Delivered package:** `create.hmod`, **38,309 B**, sha256
+  `d1049d3dc10254683e012663e3091afabf7615a3fe802a4e18a1d0f89cf026e1`, **68 entries**, no
+  `Cargo.lock`. `cargo horizon-mod check`: `create 0.1.2 (native-mod, format
+  native-1/0a875da…/e59da90…, for 26.3)`, the same size and sha, "unsigned".
+- **Red, verbatim** (`sdk-test-red-press.log`, the 0.1.2 press tests written before the press model
+  existed): `error[E0425]: cannot find function `press_tick_speed` in this scope` (4),
+  `error[E0425]: cannot find function `press_stroke_ticks` in this scope` (2),
+  `error[E0433]: cannot find type `PressState` in this scope` (3), `error[E0425]: cannot find function
+  `press_tick` in this scope` (3), `error[E0425]: cannot find function `pressing_output` in this
+  scope` (5), `error[E0425]: cannot find value `PRESS_RECIPES` in this scope`, ending `error: could
+  not compile `create` (lib test) due to 18 previous errors; 1 warning emitted` — exit 101.
+- **Green tests / lints** (`sdk-test.log` regenerated after the final package build,
+  `final-clippy.log`): **18 passed / 0 failed** (6 new press tests on top of 0.1.1's 12); clippy
+  `--all-targets --offline -- -D warnings` and `cargo fmt --check` both exit 0.
+- **Both `fits` lines on the delivered sha** (`sdk-fits.log`, `sdk-fits-other.log`): `0a875da  made
+  for` (exit 0) and `0b14f8a  fits` (exit 0), each inside a build-slot lease (`--step run`, package
+  metadata only — no compile). During this run `api.github.com/repos/horizon-rust/horizon/releases`
+  returned 404 on both machines, so the tool was pointed with `HORIZON_SDK_BASE` at the pin's
+  locally cached `sdk-<sha>/` release assets (`.horizon/cache/…/{sdk.json,surface.json}`, fetched
+  earlier at this pin); the fits result is computed from those real cached assets, not a guess.
 - **Zero jar-derived asset bytes** (`check_provenance.py --check`):
   `OK: zero jar-derived asset bytes — 59 candidate files, 68 packaged files, 0 matches against
   11548 jar entries`. `PROVENANCE.md` is the per-file report; `gen_assets.py --check` re-renders
-  all 59 generated files byte-for-byte, including the five new kinetic blocks.
+  all 59 generated files byte-for-byte.
 - **SDK gate:** `verify-sdk-package.py create` → **1/1** (package sha, `runtime.rs` byte-identical
-  `5d60fbfb8578`, `package matches the tree`, R9 tables/deps/build-script, no lock, 12 tests,
+  `b8fa9991c913`, `package matches the tree`, R9 tables/deps/build-script, no lock, 18 tests,
   clippy, check, fits, skills gate).
-- **Dialect:** `check_261_dialect.py ports/create` → both recipe and loot table clean.
-- **In-game transcript** (green `e2e-launcher.log`, launcher-built game at the pin):
-  phase A `CREATE_SOURCE x=300 y=101 z=0 speed=16 capacity=16384 stress=0 status=Running`; phase B
-  `CREATE_SOURCE refused: no Create block entity at [304, 101, 0]`; phase D result
-  `create:andesite_alloy` with `{"create:andesite_alloy":1, "minecraft:andesite":2,
-  "minecraft:iron_nugget":2}`; phase E `ctl block` read-back of all four placed ids, then
-  `CREATE_NETWORK x=301 y=101 z=0 speed=16 stress=8 capacity=16384 status=Running`, the neighbour
-  read-back `CREATE_NETWORK published x=301 y=101 z=0 speed=16 stress=8 capacity=16384
-  status=Running`, the idle control `CREATE_NETWORK x=305 y=101 z=0 speed=0 stress=0 capacity=0
-  status=Idle`, and the differential after placing an out-of-component press at (304,101,0)
-  still `stress=8`. `PASS … EXIT:0`.
+- **Dialect / inventory / skills:** `check_261_dialect.py ports/create` clean; `inventory.py --check`
+  matches the carried set; `check-skills.py --notes ports/create` PASS (the `Skills:` line is above).
+- **In-game transcript** (green `e2e-launcher.log`, launcher-built game at the pin): phases A–E
+  unchanged and green (A `CREATE_SOURCE … speed=16 capacity=16384 stress=0 status=Running`, B
+  refusal, C item read-back, D alloy craft with 2+2 ingredients consumed, E `CREATE_NETWORK …
+  speed=16 stress=8 …`, the neighbour `CREATE_NETWORK published …`, the idle shaft and the
+  differential press). Phase F (0.1.2):
+  `CREATE_PRESS load x=302 y=101 z=0 input=minecraft:iron_ingot` →
+  `CREATE_PRESS x=302 y=101 z=0 speed=16 neighbour_speed=16 input=minecraft:iron_ingot output= progress=10`
+  (head advancing) → after the 70-tick wait
+  `CREATE_PRESS x=302 y=101 z=0 speed=16 neighbour_speed=16 input= output=create:iron_sheet progress=120`
+  → unpowered control
+  `CREATE_PRESS x=304 y=101 z=0 speed=0 neighbour_speed=0 input=minecraft:iron_ingot output= progress=0`.
+  `PASS … EXIT:0`.
 - **Control** (`e2e-launcher-control.log`, unmodded Nightly): `Unknown block type
   'create:creative_motor'`, `Unknown or incomplete command … create source …`, `FAIL … EXIT:1`.
-- **Selftest** (`e2e-launcher-selftest.log`, `SELFTEST=1` expecting `stress=9` for the solved
-  component): `FAIL: E network: expected 'CREATE_NETWORK … stress=9 …', got '… stress=8 …'`,
+- **Selftest** (`e2e-launcher-selftest.log`, `SELFTEST=press` expecting `create:brass_sheet`):
+  `FAIL: F transform: expected output=create:brass_sheet, got '… output=create:iron_sheet progress=120'`,
   `EXIT:1`.
 - **E2E log gate:** `check-e2e-logs.py create-e2e --strict` → `logs=3 ok=3 missing-exit=0 bad-exit=0`.
 
-## Next slice (0.1.2 — press behaviour + cross-mod gate)
+## Next slice (0.1.3 — close the cross-mod gate from the dependent side)
 
-**Family:** turn the mechanical press from a stress node into a working consumer, and close the
-active cross-mod gate with a paired dependent port.
+**Family:** the active cross-mod demonstration gate, paired with a dependent port that has its own
+write ownership. The press is now a working consumer (this slice), so the remaining gap is the
+add-on half of mechanism 2, not another Create behaviour.
 
-**Gap line:** coverage table row `mechanical press *pressing* behaviour — not ported — 0.1.2: the
-press is a stress node in 0.1.1, but no item transform runs yet`; second gap
-`per-tick re-solve in block_entity_tick — blocked(no-level-in-tick-event)`. This is still the
-`machines` half of Create's deep tier, so it fits the approved approach; the cross-mod half needs
-another port's write ownership and must be dispatched as a paired brief with disjoint owners.
+**Gap line:** `neighbour BE publish (cross-mod data feed) — tested (in-port)`: the gate stays active
+because the accepted proof needs a *second* port's parsed readout, not this port's
+`CREATE_NETWORK published …`. The secondary gap `per-tick re-solve in block_entity_tick —
+blocked(no-level-in-tick-event)` is still SDK-bound and is not scheduled ahead of the gate.
 
-**First surface and concrete assertion:** give the press a one-item input slot and a press recipe
-(the artefact's andesite-alloy pressing path), read the solved `Speed` from the adjacent shaft's
-published NBT (mechanism 2, not a Rust symbol), and after enough ticks assert through
-`ctl screen`/`ctl inventory` that the input was consumed and the stated output appeared; the
-counterfactual is the same press with no adjacent source, which must leave the input untouched.
-Pair with a dependent add-on slice that reads the shaft's `Speed`/`Ports` and report the gate closed
-only if that port's own parsed readout asserts the value.
+**Why it fits the tier:** the `machines` half of the deep tier already publishes the four values;
+reading them from a neighbour is the documented interop contract (architecture §4.4 / mechanism 2).
+It does not add a new Create mechanic, so it stays within the approved approach.
+
+**Concrete assertion:** a paired `bellsandwhistles` or `create_aquatic_ambitions` slice places its
+own machine next to a `create:shaft[axis=x]` in a driven component, reads that shaft's published
+`Speed` from its saved NBT in **its own** parsed `ctl` readout, and asserts `speed=16` with an
+unpowered control `speed=0`, a `SELFTEST` ending `EXIT:1`, and `check-e2e-logs --strict` green on
+its own log. Report the gate closed only when that port's readout asserts the value from its own
+process — never from a Rust symbol and never from this port's log. Needs a paired brief with
+disjoint write owners; this port must not edit the dependent port.
