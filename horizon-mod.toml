@@ -1,6 +1,6 @@
 id = "create"
 name = "Create"
-version = "0.1.2"
+version = "0.1.3"
 description = """Create for Horizon — the kinetics engine, a working mechanical press and the interop surface dependent add-ons bind to.
 A pure bounded network solver in src/runtime.rs recognises shafts, cogwheels, the creative motor and the
 mechanical press, propagates rotation across connected faces and charges stress as the sum of consumer
@@ -15,5 +15,5 @@ capabilities = ["registries"]
 
 [native]
 game = "26.3"
-horizon = "0a875da91dbb0fdcb7ba8c42c11341aa229af51a"
+horizon = "7ec3f5b46c2cd06bff377e8080bffef3e7edff19"
 mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"

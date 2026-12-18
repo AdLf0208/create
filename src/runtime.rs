@@ -15,6 +15,21 @@ pub enum NetworkStatus {
     Overstressed,
 }
 
+impl NetworkStatus {
+    /// The string Create publishes under `NetworkStatus` in a block entity's saved NBT.
+    ///
+    /// This is the exact spelling a dependent add-on parses (architecture §4.4), so it lives
+    /// in the pure model where it is unit-tested rather than in the glue.
+    #[must_use]
+    pub fn as_published(self) -> &'static str {
+        match self {
+            Self::Generated => "Running",
+            Self::Idle => "Idle",
+            Self::Overstressed => "Overstressed",
+        }
+    }
+}
+
 /// The four values an add-on reads from a neighbouring Create block entity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KineticState {
@@ -623,6 +638,22 @@ mod solver_tests {
                 .axis,
             Axis::Z
         );
+    }
+}
+
+/// Slice 4 (0.1.3): the dependent readout contract. Written before the
+/// published status strings move into the pure model.
+#[cfg(test)]
+mod interop_contract_tests {
+    use super::*;
+
+    #[test]
+    fn network_status_publishes_the_artefacts_strings() {
+        // The strings a dependent add-on reads under `NetworkStatus` from a
+        // neighbouring Create block entity's saved NBT (architecture §4.4).
+        assert_eq!(NetworkStatus::Generated.as_published(), "Running");
+        assert_eq!(NetworkStatus::Idle.as_published(), "Idle");
+        assert_eq!(NetworkStatus::Overstressed.as_published(), "Overstressed");
     }
 }
 

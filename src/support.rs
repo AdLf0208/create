@@ -15,7 +15,7 @@ use mod_api::{
 };
 
 use crate::runtime::{
-    DEFAULT_SPEED, KineticNode, KineticState, MOTOR_CAPACITY, NetworkStatus, Pos, PressState,
+    DEFAULT_SPEED, KineticNode, KineticState, MOTOR_CAPACITY, Pos, PressState,
     node_from_state, press_tick, solve_network, source_state,
 };
 use crate::{MOTOR, PRESS};
@@ -30,10 +30,8 @@ const INPUT: &str = "InputItem";
 const OUTPUT: &str = "OutputItem";
 const PROGRESS: &str = "PressProgress";
 
-/// The status strings a Create network publishes.
-const RUNNING: &str = "Running";
+/// The status strings a Create network publishes (the pure model owns the mapping).
 const IDLE: &str = "Idle";
-const OVERSTRESSED: &str = "Overstressed";
 
 /// A newly placed motor starts at the artefact's canonical source speed; the first tick
 /// publishes `Generated`/`Running` and the rest of the fields.
@@ -137,16 +135,7 @@ fn write_published(data: &mut Compound, state: KineticState) {
     put_f32(data, SPEED, state.speed as f32);
     put_f32(data, CAPACITY, state.capacity as f32);
     put_f32(data, STRESS, state.stress as f32);
-    data.insert(STATUS.into(), Tag::String(status_name(state.status).into()));
-}
-
-/// The published status string for a solved state.
-fn status_name(status: NetworkStatus) -> &'static str {
-    match status {
-        NetworkStatus::Generated => RUNNING,
-        NetworkStatus::Idle => IDLE,
-        NetworkStatus::Overstressed => OVERSTRESSED,
-    }
+    data.insert(STATUS.into(), Tag::String(state.status.as_published().into()));
 }
 
 /// NBT stores an f32 as its raw IEEE-754 bits (`Tag::Float(u32)`).
@@ -345,7 +334,7 @@ fn network_readout(host: &mut dyn ServerHost, invocation: &CommandInvocation) ->
             state.speed,
             state.stress,
             state.capacity,
-            status_name(state.status)
+            state.status.as_published()
         ),
     );
 

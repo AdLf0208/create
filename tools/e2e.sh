@@ -15,11 +15,14 @@
 #     (302,101,0), read the adjacent shaft's published speed from its block entity NBT, tick to
 #     the artefact's 60-tick strike, and assert the input was consumed and create:iron_sheet
 #     appeared. The unpowered press at (304,101,0) must leave its input untouched.
+#  V  visual evidence in the same leg: render the driven press line and write frame(s) to
+#     SHOT_DIR (the hosted workflow uploads them as e2e-shots-<runid>; read-open then deleted).
 #
 # The control run uses the unmodded Nightly game (`GAME=$CONTROL_GAME`): the command does
 # not exist, phase A's line never arrives, and the leg fails (EXIT:1). `SELFTEST=1` changes
 # only phase E's expected stress from 8 to 9; `SELFTEST=press` changes only phase F's expected
-# output to create:brass_sheet, so the inverted assertion fails there (EXIT:1).
+# output to create:brass_sheet, so the inverted assertion fails there (EXIT:1). In an inverted
+# leg the FAIL line carries the marker the hosted workflow requires.
 #
 # Every mod command goes through `ctl chat` and every reply is read from `ctl events
 # --since` (a sequence marker), never from the tail of the log.
@@ -60,7 +63,17 @@ mkdir -p "$(dirname "$SOCK")" "$XDG_CONFIG_HOME"
 rm -f "$SOCK"
 
 ctl() { "$CTL" --socket "$SOCK" "$@"; }
-fail() { echo "FAIL: $*" >&2; ctl logs --lines 60 >&2 || true; exit 1; }
+# In an inverted SELFTEST leg the FAIL line carries the marker the hosted workflow
+# requires before it accepts the non-zero exit as the expected inversion.
+fail() {
+    case "$SELFTEST" in
+        0) echo "FAIL: $*" >&2 ;;
+        1) echo "FAIL (selftest, must fail): $*" >&2 ;;
+        *) echo "FAIL (selftest: must fail): $*" >&2 ;;
+    esac
+    ctl logs --lines 60 >&2 || true
+    exit 1
+}
 trap 'echo "ERR(line $LINENO): $BASH_COMMAND [rc=$?]" >&2' ERR
 cleanup() {
     local status=$?
@@ -269,5 +282,24 @@ case "$REPLY" in
         echo "  F: unpowered press left the input untouched" >&2 ;;
     *) fail "F cold control: expected an untouched input, got '$REPLY'" ;;
 esac
+
+# Phase V — visual evidence in the same leg (no separate rebuild): the driven press line
+# rendered from the west at eye level and from above. The hosted workflow uploads
+# e2e-shots/ as e2e-shots-<runid>; the slice agent read-opens each frame against phases E/F,
+# records the verdict + sha256 as text and deletes the PNGs.
+SHOT_DIR=${SHOT_DIR:-$PWD/e2e-shots}
+mkdir -p "$SHOT_DIR"
+shot() { # shot <file> <x> <y> <z> <yaw> <pitch>
+    local file=$1
+    ctl command "execute in minecraft:the_end run tp @s $2 $3 $4 $5 $6" >/dev/null 2>&1 || true
+    ctl wait 10 >/dev/null 2>&1 || true
+    if ctl screenshot "$SHOT_DIR/$file" >/dev/null 2>&1; then
+        echo "  V: wrote $SHOT_DIR/$file" >&2
+    else
+        echo "  V: screenshot $file failed; no frame is claimed" >&2
+    fi
+}
+shot create-press-line.png "$((X0 - 1)).5" 102 0.5 -90 25
+shot create-press-line-above.png "$((X0 + 1)).5" 106 0.5 -90 55
 
 echo "PASS: Create interop surface, kinetics engine and press transform proven in game (LEG=${LEG:-green} SELFTEST=$SELFTEST)"
